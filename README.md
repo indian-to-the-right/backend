@@ -8,4 +8,4 @@ uv sync
 uv run fastapi dev
 ```
 
-http://127.0.0.1:8000/status-check を開いて､okと出れば成功
+http://127.0.0.1:8000/healthz を開いて､okと出れば成功

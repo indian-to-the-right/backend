@@ -2,6 +2,6 @@ from fastapi import FastAPI
 
 app = FastAPI()
 
-@app.get("/status-check")
+@app.get("/healthz")
 def status_check():
     return {"status": "ok"}

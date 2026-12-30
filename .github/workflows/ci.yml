@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      db:
+        image: postgres:16
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: app
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U app -d app"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # CI の中だけで使う使い捨て DB の値
+      DATABASE_URL: postgresql+psycopg://app:app@localhost:5432/app
+      TEST_DATABASE_URL: postgresql+psycopg://app:app@localhost:5432/app_test
+      PGPASSWORD: app
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - name: テスト用 DB を作る
+        run: psql -h localhost -U app -d app -c 'CREATE DATABASE app_test'
+      - name: 空の DB にマイグレーションを適用する
+        run: uv run alembic upgrade head
+      - name: API を起動して応答を確認する
+        run: |
+          uv run fastapi run --port 8000 &
+          curl --fail --silent --show-error --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/healthz
+      - name: テストと OpenAPI の検証
+        run: uv run pytest

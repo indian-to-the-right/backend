@@ -1,0 +1,3488 @@
+openapi: 3.1.0
+info:
+  title: インド人を右に — ツーリング API
+  version: 1.1.0
+  description: |-
+    ツーリング中の経路案内と走行後の共有に使う API。Expo アプリから FastAPI サーバーを呼び出す。
+    ベースパスは `/v1`。日時はタイムゾーン付きの RFC 3339、座標は WGS 84 の十進度、距離は m。
+
+    ## 投稿ごとに公開範囲を選ぶ
+
+    | 選択肢 | 閲覧できる人 | ルートの表示 |
+    | --- | --- | --- |
+    | 投稿しない | 本人のみ | 本人の走行記録に残す |
+    | 友だち限定（既定） | 本人と承認済みの友だち | 投稿者名、始点・終点を含む詳細な軌跡、訪問先を表示 |
+    | 匿名で一般公開 | ログインしていない人を含む全員 | 投稿者名を伏せ、出発地と到着地は都道府県まで。保護範囲を除いた区間だけを表示 |
+
+    既存投稿と公開範囲を省略した投稿は友だち限定（`friends`）。走行中の位置と未投稿の記録は常に本人だけが閲覧できる。
+
+    ### 匿名で一般公開する手順
+    1. `POST /posts/public-preview` に投稿内容を送る。ルートの始点・終点から半径 1 km を初期設定で隠す。半径は変更でき、途中で通る自宅付近なども追加で指定できる。
+    2. Expo はサーバーが返した公開用の地図、地域名、本文、写真を表示する。非表示区間の両端を直線で結ばない。写真の写り込みや文章から自宅や本人を推測できないか、利用者に確認を促す。
+    3. 利用者が確認したら `POST /posts` に `visibility: public_anonymous` と `preview_token` を送る。確認した内容だけを公開する。取り消すときは `DELETE /posts/{post_id}` を使う。
+
+    ## 走行から投稿まで
+    1. Expo のトップ画面に Google マップを表示する。`searchPlaces` で目的地を選び、`computeRoute` の経路を確認する。
+    2. `startRide` で記録を開始する。ナビには [Google Navigation SDK](https://developers.google.com/maps/documentation/cross-platform/navigation) を使い、実走軌跡は端末の GPS で記録する。
+    3. `suggestDetours` または `getFuelAdvice` で候補を探す。追加する場所を選んだら現在地から `computeRoute` を再実行する。
+    4. 到着した地点を `putRideStop` で記録し、任意で星を付ける。走行終了時に `completeRide` へ実測点を送り、返った順に線を描く。
+    5. 写真は `uploadPhoto` で登録する。友だち限定なら、詳細な軌跡を確認してから `createPost` を呼ぶ。一般公開する場合は上記のプレビューを先に取得する。
+    6. 友だちの投稿は `listTimeline` と `getPost`、匿名投稿は `listPublicPosts` と `getPublicPost` で表示する。
+
+    ## 地図との連携
+    日本での利用を想定し、自動車向け参考経路（DRIVE）を表示する。[二輪車専用モードの対応地域](https://developers.google.com/maps/documentation/routes/coverage-two-wheeled)に日本が含まれていないため、二輪車の通行可否は判定しない。
+    FastAPI は Places API (New) と Routes API を呼び、Expo はネイティブ SDK を含む[開発ビルド](https://docs.expo.dev/develop/development-builds/introduction/)を使う。Web サービス用の Google API キーはサーバーで管理する。
+    Google の経路線、案内トークン、施設名や施設の座標は一時表示に限る。永続化する地点情報は Place ID、利用者の実測点、入力内容に限り、[Places](https://developers.google.com/maps/documentation/places/web-service/policies) と [Routes](https://developers.google.com/maps/documentation/routes/policies) の帰属表示を維持する。
+
+    ## 実装時の取り決め
+    認証が必要な操作には Bearer トークンを使う。認証用の操作と `/public/` 以下の閲覧はトークン不要。すべての応答に `Cache-Control: private, no-store` を付ける。FastAPI の入力検証エラーも共通の Error 形式に変換する。
+    本文の例にある ID、トークン、経路や施設は説明用の架空データ。保護半径、プレビューの有効時間、件数・容量上限と給油の判定条件は初版向けの設計値。
+servers:
+  - url: /v1
+    description: FastAPI の提供元を基準とする。Expo では接続先の HTTPS オリジンを指定する。
+tags:
+  - name: アカウント
+    description: アカウント登録、セッション管理、本人情報の変更。
+  - name: マップ・ナビ
+    description: 目的地検索、走行画面の経路、寄り道、給油の目安。
+  - name: 走行記録・評価
+    description: 本人だけが操作できる実走記録と、訪問したスポットの星評価。
+  - name: 友だち
+    description: ユーザー名での検索、申請、承認と友だちの管理。
+  - name: 投稿・タイムライン
+    description: 写真の登録、公開範囲を選んで投稿、友だちのタイムライン。
+  - name: 匿名で一般公開
+    description: 公開前に位置を隠して内容を確認する。一般公開した投稿と写真はログインせずに閲覧できる。
+security:
+  - bearerAuth: []
+paths:
+
+  /auth/register:
+    post:
+      tags:
+        - アカウント
+      summary: アカウントを作成する
+      description: 登録と同時にログインする。メールアドレスまたはユーザー名が使用済みの場合は 409。
+      operationId: registerAccount
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterInput'
+            example:
+              email: umi@example.com
+              password: example-only-ride-2026
+              handle: umi_rider
+              display_name: うみ
+      responses:
+        '201':
+          description: アカウントを作成し、トークンを発行した。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+              example:
+                account:
+                  id: 8eec3cb7-e67d-440d-a911-000000000001
+                  handle: umi_rider
+                  display_name: うみ
+                  email: umi@example.com
+                access_token: example-access-token
+                token_type: Bearer
+                expires_in: 3600
+                refresh_token: example-refresh-token
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/login:
+    post:
+      tags:
+        - アカウント
+      summary: ログインする
+      description: メールアドレスとパスワードで端末ごとのセッションを開始する。認証失敗は理由にかかわらず 401。
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginInput'
+            example:
+              email: umi@example.com
+              password: example-only-ride-2026
+      responses:
+        '200':
+          description: この端末のセッションと本人情報。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+              example:
+                account:
+                  id: 8eec3cb7-e67d-440d-a911-000000000001
+                  handle: umi_rider
+                  display_name: うみ
+                  email: umi@example.com
+                access_token: example-access-token
+                token_type: Bearer
+                expires_in: 3600
+                refresh_token: example-refresh-token
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/refresh:
+    post:
+      tags:
+        - アカウント
+      summary: セッションを更新する
+      description: 有効な更新トークンを一度だけ使う。成功したら端末内の両トークンを置き換える。
+      operationId: refreshSession
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshInput'
+            example:
+              refresh_token: example-refresh-token
+      responses:
+        '200':
+          description: 新しいアクセストークンと更新トークン。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+              example:
+                account:
+                  id: 8eec3cb7-e67d-440d-a911-000000000001
+                  handle: umi_rider
+                  display_name: うみ
+                  email: umi@example.com
+                access_token: example-new-access
+                token_type: Bearer
+                expires_in: 3600
+                refresh_token: example-new-refresh
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/logout:
+    post:
+      tags:
+        - アカウント
+      summary: ログアウトする
+      description: 指定した更新トークンに対応する端末セッションを失効させる。失効後の再送も 204。
+      operationId: logout
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshInput'
+            example:
+              refresh_token: example-refresh-token
+      responses:
+        '204':
+          description: このセッションを終了した。
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /me:
+    get:
+      tags:
+        - アカウント
+      summary: 自分のアカウントを取得する
+      description: ログイン中の登録情報を返す。
+      operationId: getMyAccount
+      responses:
+        '200':
+          description: ログイン中のアカウント。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+              example:
+                id: 8eec3cb7-e67d-440d-a911-000000000001
+                handle: umi_rider
+                display_name: うみ
+                email: umi@example.com
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      tags:
+        - アカウント
+      summary: 自分の表示名を変更する
+      description: ユーザー名とメールアドレスは変更しない。
+      operationId: updateMyAccount
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EditAccountInput'
+            example:
+              display_name: うみライダー
+      responses:
+        '200':
+          description: 表示名を変更したアカウント。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+              example:
+                id: 8eec3cb7-e67d-440d-a911-000000000001
+                handle: umi_rider
+                display_name: うみライダー
+                email: umi@example.com
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+        - アカウント
+      summary: 退会する
+      description: 全セッションとプレビューを失効させ、匿名投稿の一般公開を停止する。公開用の画像を含む本人の投稿、写真、走行記録、友だち関係、申請、アカウントを削除する。Expo 側で実行前に確認する。
+      operationId: deleteMyAccount
+      responses:
+        '204':
+          description: 退会が完了した。
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /places/search:
+    post:
+      tags:
+        - マップ・ナビ
+      summary: 目的地を名前や住所で検索する
+      description: Places API (New) の Text Search を利用する。検索語や現在地は本文に入れる。一致しなければ空配列。選んだ place_id を computeRoute に渡す。
+      operationId: searchPlaces
+      externalDocs:
+        description: Google Places のテキスト検索
+        url: https://developers.google.com/maps/documentation/places/web-service/text-search
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlaceSearchInput'
+            example:
+              query: 海辺公園
+              near:
+                latitude: 37.45
+                longitude: 138.85
+      responses:
+        '200':
+          description: 目的地の候補一覧。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaceList'
+              example:
+                items:
+                  - place_id: ChIJ_Demo_SeasidePark
+                    name: 海辺公園
+                    location:
+                      latitude: 37.55
+                      longitude: 138.66
+                    attributions: []
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/MapsError'
+        '504':
+          $ref: '#/components/responses/MapsTimeout'
+
+  /places/{place_id}:
+    get:
+      tags:
+        - マップ・ナビ
+      summary: スポットの最新情報を表示する
+      description: 訪問先や友だちの投稿を開くときに Place ID から施設情報を取得する。取得できない場合も投稿の実測点・星・感想は表示できる。
+      operationId: getPlace
+      externalDocs:
+        description: Google Places の場所の詳細
+        url: https://developers.google.com/maps/documentation/places/web-service/place-details
+      parameters:
+        - $ref: '#/components/parameters/PlaceId'
+      responses:
+        '200':
+          description: 現在の施設名、地図に表示する位置、帰属情報。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Place'
+              example:
+                place_id: ChIJ_Demo_SeasidePark
+                name: 海辺公園
+                location:
+                  latitude: 37.55
+                  longitude: 138.66
+                attributions: []
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/MapsError'
+        '504':
+          $ref: '#/components/responses/MapsTimeout'
+
+  /routes/compute:
+    post:
+      tags:
+        - マップ・ナビ
+      summary: 経路を検索する・寄り道を追加して再検索する
+      description: |-
+        Routes API の Compute Routes を DRIVE、TRAFFIC_AWARE、経由地は停車扱い（via=false）で呼ぶ。並び替えは行わない。
+        最初の検索では経由地を省略できる。寄り道を選んだら origin を現在地にし、選んだ Place ID と未到着の経由地を訪問順に渡す。最終目的地は維持する。
+        Expo は Google マップに経路線を描き、走行開始時や再検索時は legs の終点列と route_token で案内を開始・更新する。トークンが使えない場合も現在地から再検索する。
+        新しい経路が得られるまで元の案内を維持する。経路なしは 422（route_not_found）。
+      operationId: computeRoute
+      externalDocs:
+        description: Routes API の案内用トークン
+        url: https://developers.google.com/maps/documentation/routes/route_token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RouteInput'
+            examples:
+              direct:
+                summary: 現在地から公園へ
+                value:
+                  origin:
+                    latitude: 37.45
+                    longitude: 138.85
+                  destination_place_id: ChIJ_Demo_SeasidePark
+              detour:
+                summary: 給油所を経由して同じ公園へ
+                value:
+                  origin:
+                    latitude: 37.483
+                    longitude: 138.801
+                  destination_place_id: ChIJ_Demo_SeasidePark
+                  stopover_place_ids:
+                    - ChIJ_Demo_FuelStop
+      responses:
+        '200':
+          description: 経路線、経由地ごとの区間情報、ナビ用のトークン。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Route'
+              examples:
+                direct:
+                  summary: 出発時
+                  value:
+                    travel_mode: DRIVE
+                    encoded_polyline: omqcFocnnYgmEfqHwaLfpZ
+                    distance_m: 23600
+                    duration_s: 2120
+                    legs:
+                      - to_place_id: ChIJ_Demo_SeasidePark
+                        distance_m: 23600
+                        duration_s: 2120
+                    route_token: example-navigation-token-1
+                    warnings: []
+                detour:
+                  summary: 給油所を追加した後
+                  value:
+                    travel_mode: DRIVE
+                    encoded_polyline: w{wcFgqdnYg{CvrFoeGn|R
+                    distance_m: 17500
+                    duration_s: 1580
+                    legs:
+                      - to_place_id: ChIJ_Demo_FuelStop
+                        distance_m: 5300
+                        duration_s: 490
+                      - to_place_id: ChIJ_Demo_SeasidePark
+                        distance_m: 12200
+                        duration_s: 1090
+                    route_token: example-navigation-token-2
+                    warnings: []
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: 入力が不正か、指定した地点を通る経路が見つからない。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                noRoute:
+                  summary: 経路なし
+                  value:
+                    code: route_not_found
+                    message: 経路が見つかりません。経由地や目的地を変更してください。
+                badOrigin:
+                  summary: 緯度の範囲外
+                  value:
+                    code: validation_error
+                    message: 出発地点を確認してください。
+                    issues:
+                      - field: body.origin.latitude
+                        message: 緯度は -90〜90 の範囲で指定してください。
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/MapsError'
+        '504':
+          $ref: '#/components/responses/MapsTimeout'
+
+  /routes/detours:
+    post:
+      tags:
+        - マップ・ナビ
+      summary: 残りのルート沿いで寄り道を探す
+      description: |-
+        Places API (New) の Search Along Route で残りの経路付近を優先する。候補が経路上にあるとは限らない。
+        current_location を routingParameters.origin に指定する。候補への距離は各 routingSummaries の最初の区間を使う。
+        候補なしは空配列。選択後は place.place_id を computeRoute の stopover_place_ids に加える。
+      operationId: suggestDetours
+      externalDocs:
+        description: Places API の経路沿い検索
+        url: https://developers.google.com/maps/documentation/places/web-service/search-along-route
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DetourInput'
+            example:
+              current_location:
+                latitude: 37.483
+                longitude: 138.801
+              remaining_polyline: w{wcFgqdnYwaLfpZ
+              category: restaurant
+      responses:
+        '200':
+          description: 経路付近の候補と、各候補までの道路距離。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DetourList'
+              example:
+                items:
+                  - place:
+                      place_id: ChIJ_Demo_Cafe
+                      name: 峠の喫茶店
+                      location:
+                        latitude: 37.514
+                        longitude: 138.734
+                      attributions: []
+                    distance_from_current_m: 8400
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/MapsError'
+        '504':
+          $ref: '#/components/responses/MapsTimeout'
+
+  /routes/fuel-advice:
+    post:
+      tags:
+        - マップ・ナビ
+      summary: 給油の目安とルート付近の給油所を確認する
+      description: |-
+        remaining_range_m が未入力なら unknown。入力済みなら remaining_distance_m + reserve_m が remaining_range_m を超えるときに refuel_suggested、それ以外は within_range。
+        判定とは独立に経路沿いの給油所を検索する。見つからない場合は stations を空配列にし、給油不要とは判断しない。立ち寄るときは computeRoute で詳細な経路を再計算する。
+        燃費、営業状況、実際の到達可否は保証しない。運転者への参考情報として表示する。
+      operationId: getFuelAdvice
+      externalDocs:
+        description: Places API の候補までの道路距離
+        url: https://developers.google.com/maps/documentation/places/web-service/routing-summary-sar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FuelAdviceInput'
+            examples:
+              low:
+                summary: 残り航続距離が 20 km
+                value:
+                  current_location:
+                    latitude: 37.483
+                    longitude: 138.801
+                  remaining_polyline: w{wcFgqdnYwaLfpZ
+                  remaining_distance_m: 16500
+                  reserve_m: 10000
+                  remaining_range_m: 20000
+              unknown:
+                summary: 航続距離を入力しない場合
+                value:
+                  current_location:
+                    latitude: 37.483
+                    longitude: 138.801
+                  remaining_polyline: w{wcFgqdnYwaLfpZ
+                  remaining_distance_m: 16500
+                  reserve_m: 10000
+      responses:
+        '200':
+          description: 給油の目安と検索できた給油所。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FuelAdvice'
+              examples:
+                low:
+                  summary: 目的地までの余裕が足りず、候補は航続範囲内
+                  value:
+                    status: refuel_suggested
+                    reserve_m: 10000
+                    stations:
+                      - place:
+                          place_id: ChIJ_Demo_FuelStop
+                          name: 海岸通りサービスステーション
+                          location:
+                            latitude: 37.508
+                            longitude: 138.762
+                          attributions: []
+                        distance_from_current_m: 5300
+                        within_range: true
+                unknown:
+                  summary: 残り航続距離が不明
+                  value:
+                    status: unknown
+                    reserve_m: 10000
+                    stations:
+                      - place:
+                          place_id: ChIJ_Demo_FuelStop
+                          name: 海岸通りサービスステーション
+                          location:
+                            latitude: 37.508
+                            longitude: 138.762
+                          attributions: []
+                        distance_from_current_m: 5300
+                        within_range: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/MapsError'
+        '504':
+          $ref: '#/components/responses/MapsTimeout'
+
+  /rides:
+    post:
+      tags:
+        - 走行記録・評価
+      summary: 走行記録を開始する
+      description: ナビ開始時に本人用の記録を作る。実走中の位置は端末で保持する。オフラインでは端末に保存し、復帰後に開始・到着・終了の順で同期できる。
+      operationId: startRide
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartRideInput'
+            example:
+              started_at: '2026-09-12T09:00:00+09:00'
+      responses:
+        '201':
+          description: 走行記録を開始した。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordingRide'
+              example:
+                id: 8eec3cb7-e67d-440d-a911-000000000003
+                started_at: '2026-09-12T09:00:00+09:00'
+                status: recording
+                stops: []
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /rides/{ride_id}:
+    get:
+      tags:
+        - 走行記録・評価
+      summary: 自分の走行状態や終了後の軌跡を取得する
+      description: 記録中は到着済みのスポットを返す。終了後は実際に走った軌跡を含める。この操作は本人専用。友だち限定の共有分は getPost、匿名の一般公開分は getPublicPost で取得する。
+      operationId: getRide
+      parameters:
+        - $ref: '#/components/parameters/RideId'
+      responses:
+        '200':
+          description: 本人の走行記録。走行終了後は実測点を含む。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ride'
+              examples:
+                recording:
+                  summary: 記録中
+                  value:
+                    id: 8eec3cb7-e67d-440d-a911-000000000003
+                    started_at: '2026-09-12T09:00:00+09:00'
+                    status: recording
+                    stops: []
+                completed:
+                  summary: 走行終了後
+                  value:
+                    id: 8eec3cb7-e67d-440d-a911-000000000003
+                    started_at: '2026-09-12T09:00:00+09:00'
+                    status: completed
+                    stops:
+                      - id: 8eec3cb7-e67d-440d-a911-000000000004
+                        place_id: ChIJ_Demo_FuelStop
+                        arrived_at: '2026-09-12T09:24:00+09:00'
+                        stars: 4
+                    ended_at: '2026-09-12T10:15:00+09:00'
+                    track:
+                      - latitude: 37.4501
+                        longitude: 138.8502
+                      - latitude: 37.4833
+                        longitude: 138.8004
+                      - latitude: 37.5081
+                        longitude: 138.7622
+                        stop_id: 8eec3cb7-e67d-440d-a911-000000000004
+                      - latitude: 37.519
+                        longitude: 138.739
+                      - latitude: 37.531
+                        longitude: 138.715
+                      - latitude: 37.54
+                        longitude: 138.688
+                      - latitude: 37.5497
+                        longitude: 138.6601
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+        - 走行記録・評価
+      summary: 走行記録を破棄する
+      description: 記録中なら中止し、終了済みなら実走記録を削除する。関連する訪問と評価も削除する。友だち限定または匿名で一般公開中の投稿があれば 409。先に関連する投稿を削除する。破棄時は未使用のプレビューも失効させる。
+      operationId: deleteRide
+      parameters:
+        - $ref: '#/components/parameters/RideId'
+      responses:
+        '204':
+          description: 走行記録を削除した。
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /rides/{ride_id}/stops/{stop_id}:
+    put:
+      tags:
+        - 走行記録・評価
+      summary: 到着したスポットを記録し、星で評価する
+      description: |-
+        SDK の到着通知または利用者の到着確認後に呼ぶ。経由地と最終目的地のどちらにも使える。
+        同じ場所への再訪は別の stop_id にする。同じ ID で再送すると訪問を置き換え、stars を省略すると未評価に戻る。
+        本人の記録中の走行に限り、1 走行で最大 100 件。終了後の変更は 409。評価はアプリ内に保存する。
+      operationId: putRideStop
+      parameters:
+        - $ref: '#/components/parameters/RideId'
+        - $ref: '#/components/parameters/StopId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RideStopInput'
+            example:
+              place_id: ChIJ_Demo_FuelStop
+              arrived_at: '2026-09-12T09:24:00+09:00'
+              stars: 4
+      responses:
+        '200':
+          description: 登録または更新した訪問と評価。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RideStop'
+              example:
+                id: 8eec3cb7-e67d-440d-a911-000000000004
+                place_id: ChIJ_Demo_FuelStop
+                arrived_at: '2026-09-12T09:24:00+09:00'
+                stars: 4
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          description: 訪問内容または評価の入力が不正。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: validation_error
+                message: 評価を確認してください。
+                issues:
+                  - field: body.stars
+                    message: 星は 1〜5 の整数で指定してください。
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+        - 走行記録・評価
+      summary: 誤って登録した到着を取り消す
+      description: 記録中だけ訪問と星評価を削除できる。終了後は 409。
+      operationId: deleteRideStop
+      parameters:
+        - $ref: '#/components/parameters/RideId'
+        - $ref: '#/components/parameters/StopId'
+      responses:
+        '204':
+          description: 訪問を削除した。
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /rides/{ride_id}/completion:
+    put:
+      tags:
+        - 走行記録・評価
+      summary: 走行を終了し、実際に通った道を表示する
+      description: |-
+        端末で記録した点列を一括で確定する。各訪問の ID を track の到着点に一度ずつ付け、到着時刻順に並べる。
+        他の走行の ID、未登録の ID、抜け、重複、時刻の矛盾は 422。サーバーは点の順序・数を変更しない。
+        同一内容の再送は同じ結果を返し、確定後に異なる内容を送ると 409。Expo は track を順につなぎ、stop_id のある位置にスポットを描く。
+        GPS が 2 点未満なら確定せず、端末から deleteRide で中止できる。
+      operationId: completeRide
+      parameters:
+        - $ref: '#/components/parameters/RideId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteRideInput'
+            example:
+              ended_at: '2026-09-12T10:15:00+09:00'
+              track:
+                - latitude: 37.4501
+                  longitude: 138.8502
+                - latitude: 37.4833
+                  longitude: 138.8004
+                - latitude: 37.5081
+                  longitude: 138.7622
+                  stop_id: 8eec3cb7-e67d-440d-a911-000000000004
+                - latitude: 37.519
+                  longitude: 138.739
+                - latitude: 37.531
+                  longitude: 138.715
+                - latitude: 37.54
+                  longitude: 138.688
+                - latitude: 37.5497
+                  longitude: 138.6601
+      responses:
+        '200':
+          description: 本人専用の実走軌跡が確定した。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompletedRide'
+              example:
+                id: 8eec3cb7-e67d-440d-a911-000000000003
+                started_at: '2026-09-12T09:00:00+09:00'
+                status: completed
+                stops:
+                  - id: 8eec3cb7-e67d-440d-a911-000000000004
+                    place_id: ChIJ_Demo_FuelStop
+                    arrived_at: '2026-09-12T09:24:00+09:00'
+                    stars: 4
+                ended_at: '2026-09-12T10:15:00+09:00'
+                track:
+                  - latitude: 37.4501
+                    longitude: 138.8502
+                  - latitude: 37.4833
+                    longitude: 138.8004
+                  - latitude: 37.5081
+                    longitude: 138.7622
+                    stop_id: 8eec3cb7-e67d-440d-a911-000000000004
+                  - latitude: 37.519
+                    longitude: 138.739
+                  - latitude: 37.531
+                    longitude: 138.715
+                  - latitude: 37.54
+                    longitude: 138.688
+                  - latitude: 37.5497
+                    longitude: 138.6601
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /users/{handle}:
+    get:
+      tags:
+        - 友だち
+      summary: ユーザー名で友だちを探す
+      description: 完全一致でプロフィールを 1 件返す。メールアドレスや位置情報は含めない。
+      operationId: findUserByHandle
+      parameters:
+        - $ref: '#/components/parameters/Handle'
+      responses:
+        '200':
+          description: 指定したユーザーのプロフィール。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Profile'
+              example:
+                id: 8eec3cb7-e67d-440d-a911-000000000002
+                handle: tomo_trip
+                display_name: とも
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /friend-requests:
+    get:
+      tags:
+        - 友だち
+      summary: 保留中の友だち申請を一覧する
+      description: 指定した方向の未処理の申請だけを作成日時の新しい順、同時刻なら ID の降順に返す。
+      operationId: listFriendRequests
+      parameters:
+        - $ref: '#/components/parameters/Direction'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 未処理の申請一覧。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestPage'
+              example:
+                items:
+                  - id: 8eec3cb7-e67d-440d-a911-000000000007
+                    sender:
+                      id: 8eec3cb7-e67d-440d-a911-000000000001
+                      handle: umi_rider
+                      display_name: うみ
+                    recipient:
+                      id: 8eec3cb7-e67d-440d-a911-000000000002
+                      handle: tomo_trip
+                      display_name: とも
+                    created_at: '2026-09-11T18:00:00+09:00'
+                next_cursor: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags:
+        - 友だち
+      summary: 友だち申請を送る
+      description: 自分宛ては 422。すでに友だちの場合、またはいずれかの方向に保留中の申請がある場合は 409。承認までは相手の友だち限定投稿を閲覧できない。
+      operationId: sendFriendRequest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendFriendRequestInput'
+            example:
+              recipient_id: 8eec3cb7-e67d-440d-a911-000000000002
+      responses:
+        '201':
+          description: 申請を作成した。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FriendRequest'
+              example:
+                id: 8eec3cb7-e67d-440d-a911-000000000007
+                sender:
+                  id: 8eec3cb7-e67d-440d-a911-000000000001
+                  handle: umi_rider
+                  display_name: うみ
+                recipient:
+                  id: 8eec3cb7-e67d-440d-a911-000000000002
+                  handle: tomo_trip
+                  display_name: とも
+                created_at: '2026-09-11T18:00:00+09:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /friend-requests/{request_id}:
+    patch:
+      tags:
+        - 友だち
+      summary: 届いた申請を承認・却下する
+      description: 受信者だけが処理できる。どちらの場合も保留一覧から取り除く。処理済みの場合は 409。
+      operationId: respondToFriendRequest
+      parameters:
+        - $ref: '#/components/parameters/FriendRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FriendDecision'
+            example:
+              decision: accept
+      responses:
+        '204':
+          description: 承認または却下を反映した。
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+        - 友だち
+      summary: 送信済みの申請を取り消す
+      description: 送信者だけが保留中に取り消せる。処理済みは 409。
+      operationId: cancelFriendRequest
+      parameters:
+        - $ref: '#/components/parameters/FriendRequestId'
+      responses:
+        '204':
+          description: 申請を取り消した。
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /friends:
+    get:
+      tags:
+        - 友だち
+      summary: 友だちを一覧する
+      description: 承認済みの相手をユーザー名の昇順で表示する。選んだ id を listTimeline の author_id に指定できる。
+      operationId: listFriends
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 承認済みの友だち一覧。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FriendPage'
+              example:
+                items:
+                  - id: 8eec3cb7-e67d-440d-a911-000000000002
+                    handle: tomo_trip
+                    display_name: とも
+                next_cursor: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /friends/{user_id}:
+    delete:
+      tags:
+        - 友だち
+      summary: 友だち関係を解除する
+      description: 相互の関係を解除する。解除直後から、過去の友だち限定投稿、実走ルート、添付写真は相手に返さない。一般公開した匿名投稿の閲覧条件は変わらない。
+      operationId: removeFriend
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '204':
+          description: 友だち関係を解除した。
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /photos:
+    post:
+      tags:
+        - 投稿・タイムライン
+      summary: 投稿に使う写真を登録する
+      description: multipart の file に実ファイルを指定する。画像の形式と容量を検査し、向きを補正して再エンコードし、GPS・撮影時刻・機器名・埋め込みサムネイルを含むメタデータを除いた JPEG として保存する。未添付の間は本人専用。登録後
+        24 時間、投稿に添付されなかった写真は破棄する。
+      operationId: uploadPhoto
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PhotoUpload'
+            encoding:
+              file:
+                contentType: image/jpeg, image/png
+      responses:
+        '201':
+          description: 写真を登録した。戻り値の id を投稿の photo_ids に指定する。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Photo'
+              example:
+                id: 8eec3cb7-e67d-440d-a911-000000000005
+                content_type: image/jpeg
+                width_px: 1440
+                height_px: 1080
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /photos/{photo_id}:
+    get:
+      tags:
+        - 投稿・タイムライン
+      summary: 写真を表示する
+      description: 元の写真は本人、または友だち限定投稿に添付されている間の承認済みの友だちに限る。未添付、プレビュー中、匿名投稿に使った元の写真は本人だけが取得できる。プレビュー中の公開用写真 ID は有効期限内に作成者だけがここで確認できる。一般公開後の公開用
+        ID は getPublicPhoto でのみ扱う。
+      operationId: getPhoto
+      parameters:
+        - $ref: '#/components/parameters/PhotoId'
+      responses:
+        '200':
+          description: 位置情報を除いた JPEG 画像。
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /posts:
+    post:
+      tags:
+        - 投稿・タイムライン
+      summary: 公開範囲を選んで投稿する
+      description: |-
+        **友だち限定**（`friends`）は既定の設定。本文か写真、または本人の終了済みの ride_id を指定する。投稿者名と、始点・終点を含む詳細な軌跡、訪問先、星評価、写真、感想を共有する。走行・到着の時刻は含めない。
+        **匿名で一般公開**（`public_anonymous`）では previewPublicPost で内容を確認したあと、公開範囲と preview_token だけを送る。サーバーは本人の有効なトークンを一度だけ消費し、確認済みの post と同一の内容を公開する。友だちにも匿名版だけを返す。
+        トークンが欠けた入力や内容の差し替えは 422。期限切れ、使用済み、別の利用者、元の記録や写真の変更は 409 で公開しない。同じ Idempotency-Key による成功済みの再送を先に判定する。
+        両形式とも記録中の走行や使用済みの写真は 409。moments は元の track の実在する点に 1 件ずつ指定する。写真は本人の未添付分だけを重複なく合計 10 枚まで指定できる。件数・添字の違反は 422。
+      operationId: createPost
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePostInput'
+            examples:
+              tour:
+                summary: 友だち限定で給油地点に写真と感想を付ける
+                value:
+                  visibility: friends
+                  ride_id: 8eec3cb7-e67d-440d-a911-000000000003
+                  text: 海沿いを走ってきました。
+                  moments:
+                    - point_index: 2
+                      note: 給油所の脇から海が見えた。
+                      photo_ids:
+                        - 8eec3cb7-e67d-440d-a911-000000000005
+              anonymous:
+                summary: プレビューした内容を匿名で一般公開
+                value:
+                  visibility: public_anonymous
+                  preview_token: example-preview-token-only
+              plain:
+                summary: 公開範囲の省略時は友だち限定
+                value:
+                  text: 次は山のほうを走りたい。
+      responses:
+        '201':
+          description: 指定した範囲で投稿を作成した。visibility を見て詳細画面を選ぶ。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedPost'
+              examples:
+                tour:
+                  summary: 友だち限定で詳細な軌跡を共有
+                  value:
+                    id: 8eec3cb7-e67d-440d-a911-000000000006
+                    visibility: friends
+                    author:
+                      id: 8eec3cb7-e67d-440d-a911-000000000001
+                      handle: umi_rider
+                      display_name: うみ
+                    created_at: '2026-09-12T11:00:00+09:00'
+                    text: 海沿いを走ってきました。
+                    photo_ids: []
+                    ride:
+                      id: 8eec3cb7-e67d-440d-a911-000000000003
+                      track:
+                        - latitude: 37.4501
+                          longitude: 138.8502
+                        - latitude: 37.4833
+                          longitude: 138.8004
+                        - latitude: 37.5081
+                          longitude: 138.7622
+                          stop_id: 8eec3cb7-e67d-440d-a911-000000000004
+                        - latitude: 37.519
+                          longitude: 138.739
+                        - latitude: 37.531
+                          longitude: 138.715
+                        - latitude: 37.54
+                          longitude: 138.688
+                        - latitude: 37.5497
+                          longitude: 138.6601
+                      stops:
+                        - id: 8eec3cb7-e67d-440d-a911-000000000004
+                          place_id: ChIJ_Demo_FuelStop
+                          stars: 4
+                      moments:
+                        - point_index: 2
+                          note: 給油所の脇から海が見えた。
+                          photo_ids:
+                            - 8eec3cb7-e67d-440d-a911-000000000005
+                anonymous:
+                  summary: 一般公開した匿名のルート
+                  value:
+                    id: f38fa1be-3ba4-4d43-a645-7379ff639dbb
+                    visibility: public_anonymous
+                    text: 高台から海が見えました。
+                    photo_ids: []
+                    ride:
+                      start_area: 新潟県
+                      end_area: 新潟県
+                      segments:
+                        - points:
+                            - latitude: 37.4833
+                              longitude: 138.8004
+                            - latitude: 37.5081
+                              longitude: 138.7622
+                          stops:
+                            - point_index: 1
+                              place_id: ChIJ_Demo_FuelStop
+                              stars: 4
+                          moments:
+                            - point_index: 1
+                              note: 給油所の脇から海が見えた。
+                              photo_ids:
+                                - cb872fd0-18ea-4e8c-8297-1f52a0618c7b
+                        - points:
+                            - latitude: 37.531
+                              longitude: 138.715
+                            - latitude: 37.54
+                              longitude: 138.688
+                          stops: []
+                          moments: []
+                plain:
+                  summary: 友だち限定で本文だけを投稿
+                  value:
+                    id: 8eec3cb7-e67d-440d-a911-000000000008
+                    visibility: friends
+                    author:
+                      id: 8eec3cb7-e67d-440d-a911-000000000001
+                      handle: umi_rider
+                      display_name: うみ
+                    created_at: '2026-09-12T11:00:00+09:00'
+                    photo_ids: []
+                    text: 次は山のほうを走りたい。
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 走行記録・写真の状態、プレビューまたは再送キーが無効。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalid:
+                  summary: 公開前に再確認が必要
+                  value:
+                    code: preview_invalid
+                    message: もう一度プレビューを確認してください。
+                conflict:
+                  summary: 記録中の走行
+                  value:
+                    code: conflict
+                    message: 走行を終了してから投稿してください。
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /timeline:
+    get:
+      tags:
+        - 投稿・タイムライン
+      summary: 自分と友だちのタイムラインを表示する
+      description: |-
+        自分と現在の友だちの friends 投稿を新しい順に返す。author_id を省略した場合に限り、自分で管理するために本人の匿名投稿も含める。友だちの匿名投稿はここには含めない。
+        author_id で未承認の相手を指定した場合は 404。本人・友だちのいずれを指定しても匿名投稿は対象外。作成日時の降順、同時刻なら投稿 ID の降順に並べる。
+        friends の詳細は getPost、public_anonymous の詳細は getPublicPost で取得する。
+      operationId: listTimeline
+      parameters:
+        - $ref: '#/components/parameters/AuthorId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 自分の投稿と友だち限定の投稿の概要、次ページのカーソル。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TimelinePage'
+              example:
+                items:
+                  - id: 8eec3cb7-e67d-440d-a911-000000000006
+                    visibility: friends
+                    author:
+                      id: 8eec3cb7-e67d-440d-a911-000000000001
+                      handle: umi_rider
+                      display_name: うみ
+                    created_at: '2026-09-12T11:00:00+09:00'
+                    text: 海沿いを走ってきました。
+                    has_ride: true
+                    stop_count: 1
+                    cover_photo_id: 8eec3cb7-e67d-440d-a911-000000000005
+                next_cursor: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /posts/{post_id}:
+    get:
+      tags:
+        - 投稿・タイムライン
+      summary: 友だち限定の投稿と詳細なルートを見る
+      description: |-
+        投稿者本人または現在の友だちだけが取得できる。匿名投稿 ID は本人を含め 404。一般公開分には getPublicPost を使う。
+        track を順番に線で結び、各点の stop_id と stops の id を照合して訪問先と星を表示する。
+        各 moment は track[point_index] に配置する。写真は getPhoto、スポットの最新情報は getPlace から取得する。
+      operationId: getPost
+      parameters:
+        - $ref: '#/components/parameters/PostId'
+      responses:
+        '200':
+          description: 投稿本文、写真 ID、共有された実走ルートの詳細。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Post'
+              example:
+                id: 8eec3cb7-e67d-440d-a911-000000000006
+                visibility: friends
+                author:
+                  id: 8eec3cb7-e67d-440d-a911-000000000001
+                  handle: umi_rider
+                  display_name: うみ
+                created_at: '2026-09-12T11:00:00+09:00'
+                text: 海沿いを走ってきました。
+                photo_ids: []
+                ride:
+                  id: 8eec3cb7-e67d-440d-a911-000000000003
+                  track:
+                    - latitude: 37.4501
+                      longitude: 138.8502
+                    - latitude: 37.4833
+                      longitude: 138.8004
+                    - latitude: 37.5081
+                      longitude: 138.7622
+                      stop_id: 8eec3cb7-e67d-440d-a911-000000000004
+                    - latitude: 37.519
+                      longitude: 138.739
+                    - latitude: 37.531
+                      longitude: 138.715
+                    - latitude: 37.54
+                      longitude: 138.688
+                    - latitude: 37.5497
+                      longitude: 138.6601
+                  stops:
+                    - id: 8eec3cb7-e67d-440d-a911-000000000004
+                      place_id: ChIJ_Demo_FuelStop
+                      stars: 4
+                  moments:
+                    - point_index: 2
+                      note: 給油所の脇から海が見えた。
+                      photo_ids:
+                        - 8eec3cb7-e67d-440d-a911-000000000005
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags:
+        - 投稿・タイムライン
+      summary: 自分の投稿を削除し、共有を停止する
+      description: 本人が友だち限定または匿名投稿の ID を指定する。投稿と添付写真、公開用画像を削除する。削除後はすべての一覧から除外し、詳細・画像の旧 URL では 404 を返す。本人用の走行記録、訪問、評価は残す。
+      operationId: deletePost
+      parameters:
+        - $ref: '#/components/parameters/PostId'
+      responses:
+        '204':
+          description: 投稿と写真の共有を停止した。
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /posts/public-preview:
+    post:
+      tags:
+        - 匿名で一般公開
+      summary: 匿名で公開するルートや写真を事前に確認する
+      description: |-
+        **この操作では公開しない。** 本人の終了済みの走行記録を読み、FastAPI で公開用データを作る。確定済みの元の記録は変更しない。ルートのない本文や写真の投稿でも公開前に確認する。
+
+        1. 先頭と末尾の実測点を中心に、それぞれ半径 endpoint_radius_m（既定 1,000 m）の範囲を隠す。追加の hidden_areas と合わせ、途中で再び通る場合も同じ範囲を隠す。中心と半径は加工にのみ使い、保存しない。
+        2. 範囲内と境界上の点を除外する。両端が範囲外でも、範囲に触れる線分は丸ごと除外する。残った連続区間だけを segments に分け、孤立した 1 点は除く。境界の交点を新たに作ったり、離れた区間を結んだりしない。
+        3. 非表示の点に属する訪問先、星、写真、感想を除く。施設の位置が保護範囲内または判定不能ならその訪問情報と関連する写真・感想を除く。残した各区間内で point_index を 0 から振り直す。出発・到着は都道府県名までとし、特定できない場合は null。全区間が隠れたときは segments を空にする。
+        4. 本人と投稿を結び付ける情報は公開版に含めない。公開用の写真には新しい ID を付け、元の ID、元ファイル名、撮影情報は渡さない。除外した写真は添付扱いにせず、公開用の画像や表紙にしない。
+        5. Expo で post と写真を表示する。本文、写真の写り込み、表示される道の形から個人や住居を推測できることを案内する。内容を変更した場合は再度プレビューする。確認後だけ createPost にトークンを渡す。
+
+        写真の所有権・件数と添字の条件は createPost と同じ。記録中または使用済みの写真は 409。期限切れのプレビューと未公開の派生画像は破棄する。処理に失敗したら公開用データを返さず、元の経路に切り替えない。
+      operationId: previewPublicPost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublicPreviewInput'
+            example:
+              ride_id: 8eec3cb7-e67d-440d-a911-000000000003
+              text: 高台から海が見えました。
+              privacy:
+                endpoint_radius_m: 1000
+                hidden_areas:
+                  - center:
+                      latitude: 37.519
+                      longitude: 138.739
+                    radius_m: 750
+              moments:
+                - point_index: 0
+                  note: 出発の記録
+                - point_index: 2
+                  note: 給油所の脇から海が見えた。
+                  photo_ids:
+                    - 8eec3cb7-e67d-440d-a911-000000000005
+                - point_index: 3
+                  note: 途中の休憩地点
+                  photo_ids:
+                    - 8eec3cb7-e67d-440d-a911-000000000019
+      responses:
+        '200':
+          description: 確認用の匿名投稿と、本人だけが使える公開トークン。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicPreview'
+              example:
+                post:
+                  id: f38fa1be-3ba4-4d43-a645-7379ff639dbb
+                  visibility: public_anonymous
+                  text: 高台から海が見えました。
+                  photo_ids: []
+                  ride:
+                    start_area: 新潟県
+                    end_area: 新潟県
+                    segments:
+                      - points:
+                          - latitude: 37.4833
+                            longitude: 138.8004
+                          - latitude: 37.5081
+                            longitude: 138.7622
+                        stops:
+                          - point_index: 1
+                            place_id: ChIJ_Demo_FuelStop
+                            stars: 4
+                        moments:
+                          - point_index: 1
+                            note: 給油所の脇から海が見えた。
+                            photo_ids:
+                              - cb872fd0-18ea-4e8c-8297-1f52a0618c7b
+                      - points:
+                          - latitude: 37.531
+                            longitude: 138.715
+                          - latitude: 37.54
+                            longitude: 138.688
+                        stops: []
+                        moments: []
+                preview_token: example-preview-token-only
+                expires_at: '2026-09-12T11:08:00+09:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /public/posts:
+    get:
+      tags:
+        - 匿名で一般公開
+      summary: 一般公開された匿名投稿を一覧する
+      description: |-
+        ログイン不要。公開中の匿名投稿だけを新しい順に返す。ログインしても同じ内容を返す。投稿者や友だち関係で絞り込めない。author_id など未定義のパラメーターは 422。
+        公開後の情報だけで表紙と訪問数を決める。カーソルに投稿者情報や日時を露出させない。
+      operationId: listPublicPosts
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 公開範囲に残る情報だけで作った投稿の概要。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicTimelinePage'
+              example:
+                items:
+                  - id: f38fa1be-3ba4-4d43-a645-7379ff639dbb
+                    visibility: public_anonymous
+                    text: 高台から海が見えました。
+                    has_ride: true
+                    stop_count: 1
+                    cover_photo_id: cb872fd0-18ea-4e8c-8297-1f52a0618c7b
+                next_cursor: null
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /public/posts/{post_id}:
+    get:
+      tags:
+        - 匿名で一般公開
+      summary: 匿名の投稿と、保護範囲を除いたルートを見る
+      description: |-
+        ログイン不要。投稿者や友だちも同じ匿名版を見る。友だち限定、未公開、削除済みの ID は 404。プロフィール、元の走行 ID、保護範囲などは返さない。
+        Expo は segments ごとに独立した線を描き、各区間の points[point_index] に訪問先、写真、感想を配置する。区間同士は結ばない。区間がなければ線を描かず、地域名があれば表示する。
+      operationId: getPublicPost
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/PublicPostId'
+      responses:
+        '200':
+          description: 公開時に本人が確認した内容。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicPost'
+              examples:
+                visible:
+                  summary: 自宅付近を除いて 2 区間を表示
+                  value:
+                    id: f38fa1be-3ba4-4d43-a645-7379ff639dbb
+                    visibility: public_anonymous
+                    text: 高台から海が見えました。
+                    photo_ids: []
+                    ride:
+                      start_area: 新潟県
+                      end_area: 新潟県
+                      segments:
+                        - points:
+                            - latitude: 37.4833
+                              longitude: 138.8004
+                            - latitude: 37.5081
+                              longitude: 138.7622
+                          stops:
+                            - point_index: 1
+                              place_id: ChIJ_Demo_FuelStop
+                              stars: 4
+                          moments:
+                            - point_index: 1
+                              note: 給油所の脇から海が見えた。
+                              photo_ids:
+                                - cb872fd0-18ea-4e8c-8297-1f52a0618c7b
+                        - points:
+                            - latitude: 37.531
+                              longitude: 138.715
+                            - latitude: 37.54
+                              longitude: 138.688
+                          stops: []
+                          moments: []
+                hidden:
+                  summary: 走行全体が保護範囲に含まれる場合
+                  value:
+                    id: 629eb359-6268-48c7-8a8d-922dfad27491
+                    visibility: public_anonymous
+                    photo_ids: []
+                    ride:
+                      start_area: 新潟県
+                      end_area: 新潟県
+                      segments: []
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /public/posts/{post_id}/photos/{photo_id}:
+    get:
+      tags:
+        - 匿名で一般公開
+      summary: 匿名投稿の公開写真を表示する
+      description: ログイン不要。指定した投稿が現在も一般公開中で、その公開データに写真 ID が含まれることを毎回確認する。別投稿の ID、元画像の ID、非表示地点の画像、未公開・削除済みの画像は 404。元画像へのリンクや元のファイル名を返さない。
+      operationId: getPublicPhoto
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/PublicPostId'
+        - $ref: '#/components/parameters/PublicPhotoId'
+      responses:
+        '200':
+          description: 撮影情報を除いた公開用 JPEG 画像。
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Session.access_token を Authorization ヘッダーで送る。
+  parameters:
+
+    RideId:
+      name: ride_id
+      in: path
+      description: 本人の走行記録 ID。
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 8eec3cb7-e67d-440d-a911-000000000003
+
+    StopId:
+      name: stop_id
+      in: path
+      description: 端末が訪問ごとに生成する UUID。同じ到着の再送時は同じ値を使う。
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 8eec3cb7-e67d-440d-a911-000000000004
+
+    PhotoId:
+      name: photo_id
+      in: path
+      description: 登録済みの写真 ID。
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 8eec3cb7-e67d-440d-a911-000000000005
+
+    PostId:
+      name: post_id
+      in: path
+      description: 投稿 ID。
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 8eec3cb7-e67d-440d-a911-000000000006
+
+    FriendRequestId:
+      name: request_id
+      in: path
+      description: 友だち申請 ID。
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 8eec3cb7-e67d-440d-a911-000000000007
+
+    UserId:
+      name: user_id
+      in: path
+      description: 友だちのユーザー ID。
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 8eec3cb7-e67d-440d-a911-000000000002
+
+    Cursor:
+      name: cursor
+      in: query
+      description: 直前の next_cursor。初回は省略する。利用者・一覧・絞り込み条件が異なるカーソルは使えない。
+      required: false
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 1024
+
+    Limit:
+      name: limit
+      in: query
+      description: 1 ページの最大件数。
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 20
+        maximum: 50
+      example: 20
+
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: 端末が操作ごとに生成する UUID。24 時間以内の同一利用者・同一操作・同一内容の再送には初回成功時の ID を返す。内容を変更した場合や作成済みの対象が削除された場合は 409。
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 8eec3cb7-e67d-440d-a911-000000000101
+
+    PlaceId:
+      name: place_id
+      in: path
+      description: 詳細を表示する Google Place ID。
+      required: true
+      schema:
+        $ref: '#/components/schemas/PlaceId'
+      example: ChIJ_Demo_SeasidePark
+
+    Handle:
+      name: handle
+      in: path
+      description: 検索するユーザー名。
+      required: true
+      schema:
+        $ref: '#/components/schemas/Handle'
+      example: tomo_trip
+
+    Direction:
+      name: direction
+      in: query
+      description: 届いた申請は incoming、送った申請は outgoing。
+      required: false
+      schema:
+        type: string
+        enum:
+          - incoming
+          - outgoing
+        default: incoming
+      example: incoming
+
+    AuthorId:
+      name: author_id
+      in: query
+      description: 自分または友だち 1 人の ID。指定すると友だち限定の投稿だけに絞る。匿名投稿の逆引きには使用できない。
+      required: false
+      schema:
+        type: string
+        format: uuid
+      example: 8eec3cb7-e67d-440d-a911-000000000001
+
+    PublicPostId:
+      name: post_id
+      in: path
+      description: 匿名投稿の公開 ID。元の走行 ID や友だち限定の投稿 ID は使えない。
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: f38fa1be-3ba4-4d43-a645-7379ff639dbb
+
+    PublicPhotoId:
+      name: photo_id
+      in: path
+      description: 指定した公開投稿内の写真 ID。
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: cb872fd0-18ea-4e8c-8297-1f52a0618c7b
+  responses:
+
+    Unauthorized:
+      description: 認証情報が正しくないか、セッションが失効している。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: unauthorized
+            message: 認証情報を確認してください。
+      headers:
+        WWW-Authenticate:
+          description: 認証方式。
+          schema:
+            type: string
+            enum:
+              - Bearer
+
+    NotFound:
+      description: 対象がないか、閲覧・操作権限がない。非公開の記録や写真の存在は開示しない。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: not_found
+            message: 対象が見つかりません。
+
+    Conflict:
+      description: 現在の状態では処理できない。重複登録、状態の競合、再送キーの不一致など。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: conflict
+            message: 現在の状態では操作できません。
+
+    PayloadTooLarge:
+      description: 送信サイズが上限を超えた。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: payload_too_large
+            message: データのサイズを小さくしてください。
+
+    UnsupportedMedia:
+      description: 未対応の画像形式。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: unsupported_media_type
+            message: JPEG または PNG を選んでください。
+
+    InvalidInput:
+      description: 入力値や項目間の条件が不正。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: validation_error
+            message: 入力内容を確認してください。
+
+    RateLimited:
+      description: リクエストが多すぎる。Retry-After 秒後に再試行できる。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: rate_limited
+            message: 少し待ってから再度お試しください。
+      headers:
+        Retry-After:
+          description: 再試行までの秒数。
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+          example: 30
+
+    InternalError:
+      description: サーバーで予期しないエラーが発生した。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: internal_error
+            message: 処理に失敗しました。
+
+    MapsError:
+      description: Google Maps Platform の応答が不正、または一時的に利用できない。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: maps_unavailable
+            message: 地図情報を取得できませんでした。
+
+    MapsTimeout:
+      description: Google Maps Platform からの応答が制限時間を超えた。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: maps_timeout
+            message: 地図情報の取得がタイムアウトしました。
+  schemas:
+
+    FieldError:
+      type: object
+      additionalProperties: false
+      required:
+        - field
+        - message
+      properties:
+        field:
+          type: string
+          description: リクエスト内の位置。配列の要素番号は 0 始まり。
+        message:
+          type: string
+
+    Error:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          description: 分岐用のエラー名。
+          pattern: ^[a-z][a-z0-9_]*$
+        message:
+          type: string
+          description: 利用者向けの説明。入力した秘密情報や外部サービスの生のエラーは含めない。
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldError'
+          minItems: 1
+
+    Handle:
+      type: string
+      description: 友だち検索用の一意なユーザー名。英小文字、数字、アンダースコア。
+      minLength: 3
+      maxLength: 30
+      pattern: ^[a-z0-9_]{3,30}$
+
+    DisplayName:
+      type: string
+      description: 画面上の表示名。空白だけの値は不可。
+      minLength: 1
+      maxLength: 40
+      pattern: \S
+
+    Profile:
+      type: object
+      description: 友だち検索や友だち限定投稿に表示する情報。匿名投稿には含めない。
+      additionalProperties: false
+      required:
+        - id
+        - handle
+        - display_name
+      properties:
+        id:
+          type: string
+          format: uuid
+        handle:
+          $ref: '#/components/schemas/Handle'
+        display_name:
+          $ref: '#/components/schemas/DisplayName'
+
+    Account:
+      type: object
+      description: 本人だけが取得できるアカウント情報。
+      additionalProperties: false
+      required:
+        - id
+        - handle
+        - display_name
+        - email
+      properties:
+        id:
+          type: string
+          format: uuid
+        handle:
+          $ref: '#/components/schemas/Handle'
+        display_name:
+          $ref: '#/components/schemas/DisplayName'
+        email:
+          type: string
+          format: email
+          maxLength: 254
+
+    RegisterInput:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+        - handle
+        - display_name
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          description: ログやレスポンスには含めない。
+          format: password
+          writeOnly: true
+          minLength: 12
+          maxLength: 128
+        handle:
+          $ref: '#/components/schemas/Handle'
+        display_name:
+          $ref: '#/components/schemas/DisplayName'
+
+    LoginInput:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          description: ログやレスポンスには含めない。
+          format: password
+          writeOnly: true
+          minLength: 12
+          maxLength: 128
+
+    RefreshInput:
+      type: object
+      additionalProperties: false
+      required:
+        - refresh_token
+      properties:
+        refresh_token:
+          type: string
+          description: セッション更新用の非公開トークン。
+          minLength: 1
+          maxLength: 4096
+
+    EditAccountInput:
+      type: object
+      additionalProperties: false
+      required:
+        - display_name
+      properties:
+        display_name:
+          $ref: '#/components/schemas/DisplayName'
+
+    Session:
+      type: object
+      additionalProperties: false
+      required:
+        - account
+        - access_token
+        - token_type
+        - expires_in
+        - refresh_token
+      properties:
+        account:
+          $ref: '#/components/schemas/Account'
+        access_token:
+          type: string
+          minLength: 1
+        token_type:
+          type: string
+          enum:
+            - Bearer
+        expires_in:
+          type: integer
+          description: アクセストークンの有効秒数。
+          minimum: 1
+        refresh_token:
+          type: string
+          description: セッション更新用の非公開トークン。
+          minLength: 1
+          maxLength: 4096
+
+    LatLng:
+      type: object
+      additionalProperties: false
+      required:
+        - latitude
+        - longitude
+      properties:
+        latitude:
+          type: number
+          description: 緯度。
+          minimum: -90
+          maximum: 90
+        longitude:
+          type: number
+          description: 経度。
+          minimum: -180
+          maximum: 180
+
+    PlaceId:
+      type: string
+      description: Google Place ID。名称や座標と切り離して訪問先を識別する。
+      minLength: 1
+
+    Attribution:
+      type: object
+      additionalProperties: false
+      required:
+        - provider
+      properties:
+        provider:
+          type: string
+          description: 情報提供者の名称。
+        uri:
+          type: string
+          description: 提供元へのリンク。
+          format: uri
+
+    Place:
+      type: object
+      additionalProperties: false
+      required:
+        - place_id
+        - name
+        - location
+        - attributions
+      properties:
+        place_id:
+          $ref: '#/components/schemas/PlaceId'
+        name:
+          type: string
+          description: 現在の施設名または地点名。
+        address:
+          type: string
+        location:
+          $ref: '#/components/schemas/LatLng'
+        attributions:
+          type: array
+          description: 表示する第三者の帰属情報。提供がなければ空配列。
+          items:
+            $ref: '#/components/schemas/Attribution'
+
+    PlaceSearchInput:
+      type: object
+      additionalProperties: false
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          description: 施設名、地名、住所など。
+          minLength: 1
+          maxLength: 200
+          pattern: \S
+        near:
+          $ref: '#/components/schemas/LatLng'
+          description: 指定時はこの付近を優先して検索する。
+        limit:
+          type: integer
+          minimum: 1
+          default: 10
+          maximum: 20
+
+    PlaceList:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Place'
+          maxItems: 20
+
+    EncodedPolyline:
+      type: string
+      description: Google Encoded Polyline 形式（精度 5）の一時表示用の線。実走記録には使用しない。
+      minLength: 4
+
+    RouteInput:
+      type: object
+      additionalProperties: false
+      required:
+        - origin
+        - destination_place_id
+      properties:
+        origin:
+          $ref: '#/components/schemas/LatLng'
+          description: 出発地点。走行中は現在地に更新する。
+        destination_place_id:
+          $ref: '#/components/schemas/PlaceId'
+          description: 最終目的地の ID。
+        stopover_place_ids:
+          type: array
+          description: これから立ち寄る地点を訪問順に並べる。通過済みの地点と最終目的地は除く。
+          items:
+            $ref: '#/components/schemas/PlaceId'
+          default: []
+          maxItems: 5
+
+    RouteLeg:
+      type: object
+      additionalProperties: false
+      required:
+        - to_place_id
+        - distance_m
+        - duration_s
+      properties:
+        to_place_id:
+          $ref: '#/components/schemas/PlaceId'
+          description: 区間の終点。最終区間の終点は目的地。
+        distance_m:
+          type: integer
+          minimum: 0
+        duration_s:
+          type: integer
+          description: 移動時間の目安。停車時間は含まない。
+          minimum: 0
+
+    Route:
+      type: object
+      additionalProperties: false
+      required:
+        - travel_mode
+        - encoded_polyline
+        - distance_m
+        - duration_s
+        - legs
+        - route_token
+        - warnings
+      properties:
+        travel_mode:
+          type: string
+          description: 自動車向けの参考経路。二輪車の通行可否は判定しない。
+          enum:
+            - DRIVE
+        encoded_polyline:
+          $ref: '#/components/schemas/EncodedPolyline'
+        distance_m:
+          type: integer
+          description: 経由地を含めた残りの総走行距離。
+          minimum: 0
+        duration_s:
+          type: integer
+          minimum: 0
+        legs:
+          type: array
+          description: 出発地点から経由地を順に通り、最終目的地まで。
+          items:
+            $ref: '#/components/schemas/RouteLeg'
+          minItems: 1
+          maxItems: 6
+        route_token:
+          type: string
+          description: 同じ順の停車地点とともに Google Navigation SDK に渡す不透明な値。発行後速やかに使う。
+          minLength: 1
+        warnings:
+          type: array
+          description: Google から提供された注意事項をすべて利用者に表示する。
+          items:
+            type: string
+
+    DetourInput:
+      type: object
+      additionalProperties: false
+      required:
+        - current_location
+        - remaining_polyline
+        - category
+      properties:
+        current_location:
+          $ref: '#/components/schemas/LatLng'
+          description: 今いる地点。候補までの道のりの起点にする。
+        remaining_polyline:
+          $ref: '#/components/schemas/EncodedPolyline'
+          description: これから走る部分だけの経路線。必要なら現在地から再検索して取得する。
+        category:
+          type: string
+          description: 順にコンビニ、店舗、飲食店、ガソリンスタンド。
+          enum:
+            - convenience_store
+            - store
+            - restaurant
+            - gas_station
+        limit:
+          type: integer
+          minimum: 1
+          default: 10
+          maximum: 20
+
+    Detour:
+      type: object
+      additionalProperties: false
+      required:
+        - place
+        - distance_from_current_m
+      properties:
+        place:
+          $ref: '#/components/schemas/Place'
+        distance_from_current_m:
+          type:
+            - integer
+            - 'null'
+          description: 現在地から候補までの道路経由の概算距離。経路情報がなければ null。
+          minimum: 0
+
+    DetourList:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          description: 各候補の place.location を地図に表示する。
+          items:
+            $ref: '#/components/schemas/Detour'
+          maxItems: 20
+
+    FuelAdviceInput:
+      type: object
+      additionalProperties: false
+      required:
+        - current_location
+        - remaining_polyline
+        - remaining_distance_m
+      properties:
+        current_location:
+          $ref: '#/components/schemas/LatLng'
+          description: 今いる地点。候補までの道のりの起点にする。
+        remaining_polyline:
+          $ref: '#/components/schemas/EncodedPolyline'
+          description: これから走る部分だけの経路線。必要なら現在地から再検索して取得する。
+        remaining_distance_m:
+          type: integer
+          description: 案内中の目的地までの残り走行距離。経由地を含む。
+          minimum: 0
+        remaining_range_m:
+          type: integer
+          description: 利用者が入力する現在の残り航続距離。分からなければ省略する。0 は航続余力なし。
+          minimum: 0
+        reserve_m:
+          type: integer
+          description: 利用者が確保したい余裕分。初期値は 10 km。
+          minimum: 0
+          default: 10000
+
+    FuelStation:
+      type: object
+      additionalProperties: false
+      required:
+        - place
+        - distance_from_current_m
+        - within_range
+      properties:
+        place:
+          $ref: '#/components/schemas/Place'
+        distance_from_current_m:
+          type:
+            - integer
+            - 'null'
+          description: 現在地から候補までの道路経由の概算距離。経路情報がなければ null。
+          minimum: 0
+        within_range:
+          type:
+            - boolean
+            - 'null'
+          description: 給油所までの道のりと余裕分の和が残り航続距離以下なら true。距離か航続距離が不明なら null。
+
+    FuelAdvice:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - reserve_m
+        - stations
+      properties:
+        status:
+          type: string
+          description: 順に給油を提案、入力値上は余裕あり、航続距離が不明。
+          enum:
+            - refuel_suggested
+            - within_range
+            - unknown
+        reserve_m:
+          type: integer
+          minimum: 0
+        stations:
+          type: array
+          description: 残り経路付近の給油所を現在地からの道路距離順に返す。距離不明は最後。
+          items:
+            $ref: '#/components/schemas/FuelStation'
+          maxItems: 20
+
+    StartRideInput:
+      type: object
+      additionalProperties: false
+      required:
+        - started_at
+      properties:
+        started_at:
+          type: string
+          description: 端末で記録を始めた時刻。
+          format: date-time
+
+    RideStopInput:
+      type: object
+      additionalProperties: false
+      required:
+        - place_id
+        - arrived_at
+      properties:
+        place_id:
+          $ref: '#/components/schemas/PlaceId'
+        arrived_at:
+          type: string
+          description: 実際の到着時刻。走行開始以降に限る。
+          format: date-time
+        stars:
+          type: integer
+          description: 到着時に利用者が付けた星の数。省略時は未評価。
+          minimum: 1
+          maximum: 5
+
+    RideStop:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - place_id
+        - arrived_at
+      properties:
+        id:
+          type: string
+          description: 訪問 ID。
+          format: uuid
+        place_id:
+          $ref: '#/components/schemas/PlaceId'
+        arrived_at:
+          type: string
+          description: 実際の到着時刻。走行開始以降に限る。
+          format: date-time
+        stars:
+          type: integer
+          description: 到着時に利用者が付けた星の数。省略時は未評価。
+          minimum: 1
+          maximum: 5
+
+    TrackPoint:
+      type: object
+      description: 端末の GPS で測った一点。Google の検索結果や予定経路の点は使用しない。
+      additionalProperties: false
+      required:
+        - latitude
+        - longitude
+      properties:
+        latitude:
+          type: number
+          description: 緯度。
+          minimum: -90
+          maximum: 90
+        longitude:
+          type: number
+          description: 経度。
+          minimum: -180
+          maximum: 180
+        stop_id:
+          type: string
+          description: この実測点で到着した訪問の ID。到着地点以外では省略する。
+          format: uuid
+
+    CompleteRideInput:
+      type: object
+      additionalProperties: false
+      required:
+        - ended_at
+        - track
+      properties:
+        ended_at:
+          type: string
+          description: 開始時刻より後で、すべての到着時刻以降。
+          format: date-time
+        track:
+          type: array
+          description: 古い順の実測点。添字は 0 始まり。必要なら到着点と写真・感想を付ける点を残して端末側で間引く。
+          items:
+            $ref: '#/components/schemas/TrackPoint'
+          minItems: 2
+          maxItems: 30000
+
+    RecordingRide:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - started_at
+        - stops
+        - status
+      properties:
+        id:
+          type: string
+          format: uuid
+        started_at:
+          type: string
+          format: date-time
+        stops:
+          type: array
+          description: 到着順のスポット。
+          items:
+            $ref: '#/components/schemas/RideStop'
+          maxItems: 100
+        status:
+          type: string
+          enum:
+            - recording
+
+    CompletedRide:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - started_at
+        - stops
+        - status
+        - ended_at
+        - track
+      properties:
+        id:
+          type: string
+          format: uuid
+        started_at:
+          type: string
+          format: date-time
+        stops:
+          type: array
+          description: 到着順のスポット。
+          items:
+            $ref: '#/components/schemas/RideStop'
+          maxItems: 100
+        status:
+          type: string
+          enum:
+            - completed
+        ended_at:
+          type: string
+          description: 開始時刻より後で、すべての到着時刻以降。
+          format: date-time
+        track:
+          type: array
+          description: 古い順の実測点。添字は 0 始まり。必要なら到着点と写真・感想を付ける点を残して端末側で間引く。
+          items:
+            $ref: '#/components/schemas/TrackPoint'
+          minItems: 2
+          maxItems: 30000
+
+    Ride:
+      oneOf:
+        - $ref: '#/components/schemas/RecordingRide'
+        - $ref: '#/components/schemas/CompletedRide'
+      description: status が recording の間は端末で記録し、completed で軌跡が確定する。
+
+    SendFriendRequestInput:
+      type: object
+      additionalProperties: false
+      required:
+        - recipient_id
+      properties:
+        recipient_id:
+          type: string
+          description: 検索で取得した相手のユーザー ID。
+          format: uuid
+
+    FriendRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - sender
+        - recipient
+        - created_at
+      properties:
+        id:
+          type: string
+          description: 申請 ID。
+          format: uuid
+        sender:
+          $ref: '#/components/schemas/Profile'
+        recipient:
+          $ref: '#/components/schemas/Profile'
+        created_at:
+          type: string
+          format: date-time
+
+    FriendDecision:
+      type: object
+      additionalProperties: false
+      required:
+        - decision
+      properties:
+        decision:
+          type: string
+          description: accept で相互に友だちになり、reject で申請を却下する。
+          enum:
+            - accept
+            - reject
+
+    RequestPage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FriendRequest'
+          maxItems: 50
+        next_cursor:
+          type:
+            - string
+            - 'null'
+          description: 次ページのカーソル。末尾は null。
+          minLength: 1
+          maxLength: 1024
+
+    FriendPage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Profile'
+          maxItems: 50
+        next_cursor:
+          type:
+            - string
+            - 'null'
+          description: 次ページのカーソル。末尾は null。
+          minLength: 1
+          maxLength: 1024
+
+    PhotoUpload:
+      type: object
+      additionalProperties: false
+      required:
+        - file
+      properties:
+        file:
+          type: string
+          description: JPEG または PNG を 1 枚。上限 10 MiB。
+          format: binary
+
+    Photo:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - content_type
+        - width_px
+        - height_px
+      properties:
+        id:
+          type: string
+          format: uuid
+        content_type:
+          type: string
+          enum:
+            - image/jpeg
+        width_px:
+          type: integer
+          minimum: 1
+        height_px:
+          type: integer
+          minimum: 1
+
+    PostText:
+      type: string
+      description: 投稿全体の感想。空白のみは不可。
+      minLength: 1
+      maxLength: 2000
+      pattern: \S
+
+    PhotoIds:
+      type: array
+      description: 登録した写真の ID を表示順に指定する。
+      items:
+        type: string
+        format: uuid
+      uniqueItems: true
+      minItems: 1
+      maxItems: 10
+
+    Moment:
+      type: object
+      description: 写真か感想の少なくとも一方を実測点に紐付ける。スポット以外の地点も指定できる。
+      additionalProperties: false
+      required:
+        - point_index
+      properties:
+        point_index:
+          type: integer
+          description: 確定した track 配列の添字。0 が最初の実測点。
+          minimum: 0
+          maximum: 29999
+        note:
+          type: string
+          description: この場所での感想。
+          minLength: 1
+          maxLength: 500
+          pattern: \S
+        photo_ids:
+          $ref: '#/components/schemas/PhotoIds'
+      minProperties: 2
+
+    SimplePostInput:
+      type: object
+      description: 友だち限定の通常投稿。本文または写真が必要。
+      additionalProperties: false
+      properties:
+        visibility:
+          type: string
+          description: 本人と承認済みの友だちに限定する。省略時も同じ。
+          enum:
+            - friends
+          default: friends
+        text:
+          $ref: '#/components/schemas/PostText'
+        photo_ids:
+          $ref: '#/components/schemas/PhotoIds'
+      anyOf:
+        - type: object
+          required:
+            - text
+          properties:
+            text:
+              $ref: '#/components/schemas/PostText'
+          additionalProperties: true
+        - type: object
+          required:
+            - photo_ids
+          properties:
+            photo_ids:
+              $ref: '#/components/schemas/PhotoIds'
+          additionalProperties: true
+
+    RidePostInput:
+      type: object
+      description: 友だち限定。実走軌跡と訪問先を共有する。実走ルートだけでも投稿できる。
+      additionalProperties: false
+      required:
+        - ride_id
+      properties:
+        visibility:
+          type: string
+          description: 本人と承認済みの友だちに限定する。省略時も同じ。
+          enum:
+            - friends
+          default: friends
+        ride_id:
+          type: string
+          description: 自分の走行終了済みの記録。
+          format: uuid
+        text:
+          $ref: '#/components/schemas/PostText'
+        photo_ids:
+          $ref: '#/components/schemas/PhotoIds'
+        moments:
+          type: array
+          description: 元の軌跡のどの点に写真や感想を付けるかを指定する。
+          items:
+            $ref: '#/components/schemas/Moment'
+          minItems: 1
+          maxItems: 100
+
+    PreviewToken:
+      type: string
+      description: 本人とプレビュー内容に紐付く使い切りの値。URL やアクセスログに含めない。
+      minLength: 1
+      maxLength: 2048
+
+    PublishAnonymousInput:
+      type: object
+      description: 確認済みのプレビューから一般公開する。本文・走行 ID・写真や設定を同時に指定して差し替えることはできない。
+      additionalProperties: false
+      required:
+        - visibility
+        - preview_token
+      properties:
+        visibility:
+          type: string
+          description: ログイン不要の一般公開。投稿者のプロフィールは表示しない。
+          enum:
+            - public_anonymous
+        preview_token:
+          $ref: '#/components/schemas/PreviewToken'
+
+    CreatePostInput:
+      oneOf:
+        - $ref: '#/components/schemas/SimplePostInput'
+        - $ref: '#/components/schemas/RidePostInput'
+        - $ref: '#/components/schemas/PublishAnonymousInput'
+      description: 友だち限定の通常投稿、友だち限定の走行記録、確認済みの匿名投稿のいずれか。
+
+    SharedStop:
+      type: object
+      description: 友だち限定で公開するスポット。到着時刻は含めない。
+      additionalProperties: false
+      required:
+        - id
+        - place_id
+      properties:
+        id:
+          type: string
+          description: track の stop_id に対応する訪問 ID。
+          format: uuid
+        place_id:
+          $ref: '#/components/schemas/PlaceId'
+        stars:
+          type: integer
+          description: 到着時に利用者が付けた星の数。省略時は未評価。
+          minimum: 1
+          maximum: 5
+
+    SharedRide:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - track
+        - stops
+        - moments
+      properties:
+        id:
+          type: string
+          description: 元の走行記録 ID。
+          format: uuid
+        track:
+          type: array
+          description: 古い順の実測点。添字は 0 始まり。必要なら到着点と写真・感想を付ける点を残して端末側で間引く。
+          items:
+            $ref: '#/components/schemas/TrackPoint'
+          minItems: 2
+          maxItems: 30000
+        stops:
+          type: array
+          description: 実際に到着した順。
+          items:
+            $ref: '#/components/schemas/SharedStop'
+          maxItems: 100
+        moments:
+          type: array
+          description: point_index 昇順。
+          items:
+            $ref: '#/components/schemas/Moment'
+          maxItems: 100
+
+    Post:
+      type: object
+      description: 友だち限定の投稿。実走記録を共有するときだけ ride を含む。
+      additionalProperties: false
+      required:
+        - id
+        - visibility
+        - author
+        - created_at
+        - photo_ids
+      properties:
+        id:
+          type: string
+          description: 友だち限定の投稿 ID。
+          format: uuid
+        visibility:
+          type: string
+          enum:
+            - friends
+        author:
+          $ref: '#/components/schemas/Profile'
+        created_at:
+          type: string
+          format: date-time
+        text:
+          $ref: '#/components/schemas/PostText'
+        photo_ids:
+          type: array
+          description: 投稿全体の写真。地点に紐付く写真は ride.moments に含める。
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+          maxItems: 10
+        ride:
+          $ref: '#/components/schemas/SharedRide'
+
+    PostPreview:
+      type: object
+      description: 友だち限定のタイムライン用。
+      additionalProperties: false
+      required:
+        - id
+        - visibility
+        - author
+        - created_at
+        - has_ride
+        - stop_count
+      properties:
+        id:
+          type: string
+          description: 友だち限定の投稿 ID。
+          format: uuid
+        visibility:
+          type: string
+          enum:
+            - friends
+        author:
+          $ref: '#/components/schemas/Profile'
+        created_at:
+          type: string
+          format: date-time
+        text:
+          $ref: '#/components/schemas/PostText'
+        has_ride:
+          type: boolean
+          description: 実走ルートの有無。
+        stop_count:
+          type: integer
+          description: 共有されている訪問数。通常投稿は 0。
+          minimum: 0
+          maximum: 100
+        cover_photo_id:
+          type: string
+          description: 投稿全体の先頭の写真。なければ最初の写真付き地点の 1 枚目。
+          format: uuid
+
+    HiddenArea:
+      type: object
+      description: 経路の途中で通る自宅や勤務先など、追加で隠す場所。
+      additionalProperties: false
+      required:
+        - center
+        - radius_m
+      properties:
+        center:
+          $ref: '#/components/schemas/LatLng'
+          description: 利用者が地図上で選んだ中心。自宅の住所や場所の名前は送らない。
+        radius_m:
+          type: integer
+          description: この範囲の軌跡と地点を非表示にする半径（m）。
+          minimum: 500
+          maximum: 10000
+
+    RoutePrivacy:
+      type: object
+      description: 一般公開向けの設定。省略時も始点・終点の保護は有効。中心・半径を公開データやログに残さない。
+      additionalProperties: false
+      properties:
+        endpoint_radius_m:
+          type: integer
+          description: 実際の出発地点と到着地点を中心に、それぞれ自動的に隠す半径（m）。0 にして無効化することはできない。
+          minimum: 500
+          default: 1000
+          maximum: 10000
+        hidden_areas:
+          type: array
+          description: 始点・終点の保護に追加する範囲。通過のたびに適用する。
+          items:
+            $ref: '#/components/schemas/HiddenArea'
+          default: []
+          maxItems: 10
+
+    PublicRideDraft:
+      type: object
+      description: 一般公開するルートの下書き。写真は moments で実測点に紐付け、位置を判定できない投稿全体の写真は受け付けない。
+      additionalProperties: false
+      required:
+        - ride_id
+      properties:
+        ride_id:
+          type: string
+          description: 自分の走行終了済みの記録。
+          format: uuid
+        privacy:
+          $ref: '#/components/schemas/RoutePrivacy'
+        text:
+          $ref: '#/components/schemas/PostText'
+        moments:
+          type: array
+          description: 元の軌跡のどの点に写真や感想を付けるかを指定する。
+          items:
+            $ref: '#/components/schemas/Moment'
+          minItems: 1
+          maxItems: 100
+
+    PublicSimpleDraft:
+      type: object
+      description: ルートを含まない一般公開の下書き。本文または写真が必要。
+      additionalProperties: false
+      properties:
+        text:
+          $ref: '#/components/schemas/PostText'
+        photo_ids:
+          $ref: '#/components/schemas/PhotoIds'
+      minProperties: 1
+
+    PublicPreviewInput:
+      oneOf:
+        - $ref: '#/components/schemas/PublicRideDraft'
+        - $ref: '#/components/schemas/PublicSimpleDraft'
+      description: 匿名で一般公開する内容を指定する。サーバーは本人の確定済み走行記録から公開用の区間を作成する。
+
+    PublicMoment:
+      type: object
+      description: 残した実測点に付いた写真または感想。元の添字を返さない。
+      additionalProperties: false
+      required:
+        - point_index
+      properties:
+        point_index:
+          type: integer
+          description: この区間の points に対して振り直した 0 始まりの位置。
+          minimum: 0
+          maximum: 29999
+        note:
+          type: string
+          description: 公開を確認した感想。
+          minLength: 1
+          maxLength: 500
+          pattern: \S
+        photo_ids:
+          type: array
+          items:
+            type: string
+            description: この投稿のために発行したランダムな写真 ID。元の写真 ID とは異なる。
+            format: uuid
+          uniqueItems: true
+          minItems: 1
+          maxItems: 10
+      minProperties: 2
+
+    PublicStop:
+      type: object
+      description: 公開区間内で、施設自体も保護範囲の外と確認できた訪問先。訪問 ID や到着時刻は含めない。
+      additionalProperties: false
+      required:
+        - point_index
+        - place_id
+      properties:
+        point_index:
+          type: integer
+          description: この区間の points に対して振り直した 0 始まりの位置。
+          minimum: 0
+          maximum: 29999
+        place_id:
+          $ref: '#/components/schemas/PlaceId'
+        stars:
+          type: integer
+          description: 到着時に利用者が付けた星の数。省略時は未評価。
+          minimum: 1
+          maximum: 5
+
+    PublicSegment:
+      type: object
+      description: 保護範囲の外を連続して走った 1 区間。ほかの区間との間に線を描かない。
+      additionalProperties: false
+      required:
+        - points
+        - stops
+        - moments
+      properties:
+        points:
+          type: array
+          description: この区間内だけを順番に結んで描画する。線が保護範囲に触れる場合は区間を分ける。
+          items:
+            $ref: '#/components/schemas/LatLng'
+          minItems: 2
+          maxItems: 30000
+        stops:
+          type: array
+          description: この区間に残った訪問先のみ。
+          items:
+            $ref: '#/components/schemas/PublicStop'
+          maxItems: 100
+        moments:
+          type: array
+          description: この区間に残った写真と感想のみ。
+          items:
+            $ref: '#/components/schemas/PublicMoment'
+          maxItems: 100
+
+    PublicArea:
+      type:
+        - string
+        - 'null'
+      description: サーバーが判定した都道府県名まで。判定できないときは null。住所、駅名、番地、緯度経度は返さない。
+      enum:
+        - 北海道
+        - 青森県
+        - 岩手県
+        - 宮城県
+        - 秋田県
+        - 山形県
+        - 福島県
+        - 茨城県
+        - 栃木県
+        - 群馬県
+        - 埼玉県
+        - 千葉県
+        - 東京都
+        - 神奈川県
+        - 新潟県
+        - 富山県
+        - 石川県
+        - 福井県
+        - 山梨県
+        - 長野県
+        - 岐阜県
+        - 静岡県
+        - 愛知県
+        - 三重県
+        - 滋賀県
+        - 京都府
+        - 大阪府
+        - 兵庫県
+        - 奈良県
+        - 和歌山県
+        - 鳥取県
+        - 島根県
+        - 岡山県
+        - 広島県
+        - 山口県
+        - 徳島県
+        - 香川県
+        - 愛媛県
+        - 高知県
+        - 福岡県
+        - 佐賀県
+        - 長崎県
+        - 熊本県
+        - 大分県
+        - 宮崎県
+        - 鹿児島県
+        - 沖縄県
+        - null
+
+    PublicRide:
+      type: object
+      description: 一般公開用に加工したルート。元の走行 ID、開始・終了時刻、始点や終点の座標、元の経路線、保護範囲の中心と半径は含めない。
+      additionalProperties: false
+      required:
+        - start_area
+        - end_area
+        - segments
+      properties:
+        start_area:
+          $ref: '#/components/schemas/PublicArea'
+        end_area:
+          $ref: '#/components/schemas/PublicArea'
+        segments:
+          type: array
+          description: 表示できる区間を走行順に返す。全区間が隠れた場合は空配列。全体で最大 30,000 点。
+          items:
+            $ref: '#/components/schemas/PublicSegment'
+          maxItems: 15000
+
+    PublicRidePost:
+      type: object
+      description: 保護範囲を除いた走行記録の匿名投稿。
+      additionalProperties: false
+      required:
+        - id
+        - visibility
+        - photo_ids
+        - ride
+      properties:
+        id:
+          type: string
+          description: 匿名投稿ごとに新しく発行するランダムな公開 ID。
+          format: uuid
+        visibility:
+          type: string
+          description: ログイン不要の一般公開。投稿者のプロフィールは表示しない。
+          enum:
+            - public_anonymous
+        text:
+          $ref: '#/components/schemas/PostText'
+        photo_ids:
+          type: array
+          description: ルート付きでは空配列。写真は表示できる地点の moments のみに含める。
+          items:
+            type: string
+            description: この投稿のために発行したランダムな写真 ID。元の写真 ID とは異なる。
+            format: uuid
+          maxItems: 0
+        ride:
+          $ref: '#/components/schemas/PublicRide'
+
+    PublicTextPost:
+      type: object
+      description: 本文がある匿名投稿。写真も添付できる。
+      additionalProperties: false
+      required:
+        - id
+        - visibility
+        - text
+        - photo_ids
+      properties:
+        id:
+          type: string
+          description: 匿名投稿ごとに新しく発行するランダムな公開 ID。
+          format: uuid
+        visibility:
+          type: string
+          description: ログイン不要の一般公開。投稿者のプロフィールは表示しない。
+          enum:
+            - public_anonymous
+        text:
+          $ref: '#/components/schemas/PostText'
+        photo_ids:
+          type: array
+          items:
+            type: string
+            description: この投稿のために発行したランダムな写真 ID。元の写真 ID とは異なる。
+            format: uuid
+          uniqueItems: true
+          maxItems: 10
+
+    PublicPhotoPost:
+      type: object
+      description: 写真だけの匿名投稿。
+      additionalProperties: false
+      required:
+        - id
+        - visibility
+        - photo_ids
+      properties:
+        id:
+          type: string
+          description: 匿名投稿ごとに新しく発行するランダムな公開 ID。
+          format: uuid
+        visibility:
+          type: string
+          description: ログイン不要の一般公開。投稿者のプロフィールは表示しない。
+          enum:
+            - public_anonymous
+        photo_ids:
+          type: array
+          items:
+            type: string
+            description: この投稿のために発行したランダムな写真 ID。元の写真 ID とは異なる。
+            format: uuid
+          uniqueItems: true
+          minItems: 1
+          maxItems: 10
+
+    PublicPost:
+      oneOf:
+        - $ref: '#/components/schemas/PublicRidePost'
+        - $ref: '#/components/schemas/PublicTextPost'
+        - $ref: '#/components/schemas/PublicPhotoPost'
+      description: 未ログインでも取得できる公開内容。投稿者名は一律「匿名」と表示する。投稿者 ID、プロフィール、固定の別名、元の走行・写真・訪問 ID、正確な日時は含めない。
+
+    PublicPostPreview:
+      type: object
+      description: 一般公開用の概要。表紙は公開データに含まれる写真からのみ選ぶ。該当する写真がなければ省略する。
+      additionalProperties: false
+      required:
+        - id
+        - visibility
+        - has_ride
+        - stop_count
+      properties:
+        id:
+          type: string
+          description: 匿名投稿ごとに新しく発行するランダムな公開 ID。
+          format: uuid
+        visibility:
+          type: string
+          description: ログイン不要の一般公開。投稿者のプロフィールは表示しない。
+          enum:
+            - public_anonymous
+        text:
+          $ref: '#/components/schemas/PostText'
+        has_ride:
+          type: boolean
+          description: ルート付き投稿かどうか。
+        stop_count:
+          type: integer
+          description: 公開した区間に残った訪問先の件数。
+          minimum: 0
+          maximum: 100
+        cover_photo_id:
+          type: string
+          description: この投稿のために発行したランダムな写真 ID。元の写真 ID とは異なる。
+          format: uuid
+
+    PublicPreview:
+      type: object
+      description: プレビューを作った本人専用。確認中の画像は認証付きの getPhoto に公開用写真 ID を渡して確認する。
+      additionalProperties: false
+      required:
+        - post
+        - preview_token
+        - expires_at
+      properties:
+        post:
+          $ref: '#/components/schemas/PublicPost'
+          description: 公開後の詳細レスポンスと同じ内容。確認中は一般公開の URL から取得できない。
+        preview_token:
+          $ref: '#/components/schemas/PreviewToken'
+        expires_at:
+          type: string
+          description: プレビュー発行から 10 分後。期限を過ぎたら再度プレビューを取得する。
+          format: date-time
+
+    CreatedPost:
+      oneOf:
+        - $ref: '#/components/schemas/Post'
+        - $ref: '#/components/schemas/PublicPost'
+      description: visibility で友だち限定と一般公開を判別する。匿名投稿の作成者にも公開版を返す。
+
+    TimelineItem:
+      oneOf:
+        - $ref: '#/components/schemas/PostPreview'
+        - $ref: '#/components/schemas/PublicPostPreview'
+      description: 友だち限定の概要、または本人が一般公開した投稿の概要。友だちの匿名投稿を本人と結び付けない。
+
+    TimelinePage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TimelineItem'
+          maxItems: 50
+        next_cursor:
+          type:
+            - string
+            - 'null'
+          description: 次ページのカーソル。末尾は null。
+          minLength: 1
+          maxLength: 1024
+
+    PublicTimelinePage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicPostPreview'
+          maxItems: 50
+        next_cursor:
+          type:
+            - string
+            - 'null'
+          description: 次ページのカーソル。末尾は null。
+          minLength: 1
+          maxLength: 1024

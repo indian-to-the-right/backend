@@ -1,0 +1,73 @@
+name: Backend CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+# リリース間で CI の完了順によって配備順が逆転するのを防ぐ。
+concurrency:
+  group: ${{ github.event_name == 'release' && 'render-production' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+
+      - name: Build and start FastAPI with runtime dependencies
+        run: |
+          uv sync --locked --no-dev
+          uv run --no-sync uvicorn main:app --host 127.0.0.1 --port 8000 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 10 --retry-delay 1 \
+            --retry-connrefused --max-time 5 http://127.0.0.1:8000/healthz
+
+      - run: uv sync --locked
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync python -m pytest
+
+  deploy:
+    needs: ci
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Deploy the released commit to Render
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          : "${RENDER_DEPLOY_HOOK_URL:?Missing RENDER_DEPLOY_HOOK_URL secret}"
+          curl --fail --silent --show-error --max-time 30 --output /dev/null \
+            --request POST --url-query "ref=$GITHUB_SHA" "$RENDER_DEPLOY_HOOK_URL"
+
+      - name: Wait for the released commit to serve traffic
+        run: |
+          for attempt in {1..60}; do
+            if result=$(curl --silent --show-error --max-time 5 --output /dev/null \
+              --write-out '%{response_code}:%header{x-commit-sha}' \
+              https://indian-to-the-right-api.onrender.com/healthz) &&
+              [[ "$result" == "200:$GITHUB_SHA" ]]; then
+              echo "Render is serving $GITHUB_SHA"
+              exit 0
+            fi
+            echo "Waiting for Render ($attempt/60)"
+            sleep 8
+          done
+          echo "::error::Render did not serve the released commit before timeout"
+          exit 1

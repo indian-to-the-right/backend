@@ -24,6 +24,10 @@ DBのテーブルを最新にする
 uv run alembic upgrade head
 ```
 
+## 目的地・経路 API
+
+`GOOGLE_MAPS_SERVER_API_KEY` に Places API (New) と Routes API を有効にしたサーバー用キーを設定する。アプリにはこのキーを入れない。データベースに `uv run alembic upgrade head` を適用してから登録・ログインし、Bearer アクセストークンで目的地検索、経路計算、経路沿いの寄り道検索を呼び出す。
+
 ## テスト
 
 テストは、開発用とは別のDB（`backend_test`）につないで動かす。先に `.env` の `TEST_DATABASE_URL` を入れておく

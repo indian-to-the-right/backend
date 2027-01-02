@@ -2,7 +2,8 @@ from logging.config import fileConfig
 
 from alembic import context
 
-from database import Base, engine
+from database import get_engine
+from models import Base
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -37,7 +38,7 @@ def run_migrations_offline() -> None:
     script output.
 
     """
-    url = config.get_main_option("sqlalchemy.url")
+    url = get_engine().url
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -57,7 +58,7 @@ def run_migrations_online() -> None:
 
     """
 
-    connectable = engine
+    connectable = get_engine()
 
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)

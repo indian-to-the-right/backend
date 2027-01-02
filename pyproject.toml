@@ -5,7 +5,11 @@ description = "ツーリング用マップ兼SNSアプリのバックエンドAP
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
+    "alembic>=1.20.1",
     "fastapi[standard]>=0.170.1",
+    "psycopg[binary]>=3.3.11",
+    "python-dotenv>=1.2.5",
+    "sqlalchemy>=2.1.10",
 ]
 
 [dependency-groups]

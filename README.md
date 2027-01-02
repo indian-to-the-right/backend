@@ -10,6 +10,34 @@ uv run fastapi dev
 
 http://127.0.0.1:8000/healthz を開いて､okと出れば成功
 
+## 環境変数
+
+`.env.example` をコピーして `.env` を作り、値を入れる。`.env` はGitHubに載せない
+```
+cp .env.example .env
+```
+
+## マイグレーション
+
+DBのテーブルを最新にする
+```
+uv run alembic upgrade head
+```
+
+## テスト
+
+テストは、開発用とは別のDB（`backend_test`）につないで動かす。先に `.env` の `TEST_DATABASE_URL` を入れておく
+```
+uv run python -m pytest
+```
+
+## openapi.yaml
+
+APIの仕様書（v1.1.0）。アプリ側もこのファイルを参照する
+[docs/openapi.yaml](docs/openapi.yaml)
+
+変更するときは、チームで相談して決めてから、このファイルを直す
+
 ## CI/CD
 
 PR、`main` への push、GitHub Release の公開時に、実行用の依存関係だけで API を起動して `/healthz` を確認します。続いて開発用の依存関係を追加し、以下のチェックを実行します。

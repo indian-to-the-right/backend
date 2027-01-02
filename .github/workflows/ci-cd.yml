@@ -57,6 +57,7 @@ jobs:
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync alembic upgrade head
       - run: uv run --no-sync python -m pytest
+      - run: npx -y @redocly/cli@2.99.0 lint docs/openapi.yaml --extends=recommended-strict --skip-rule=info-license
 
   deploy:
     needs: ci

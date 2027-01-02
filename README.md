@@ -24,6 +24,13 @@ DBのテーブルを最新にする
 uv run alembic upgrade head
 ```
 
+## テスト
+
+テストは、開発用とは別のDB（`backend_test`）につないで動かす。先に `.env` の `TEST_DATABASE_URL` を入れておく
+```
+uv run python -m pytest
+```
+
 ## openapi.yaml
 
 APIの仕様書（v1.1.0）。アプリ側もこのファイルを参照する

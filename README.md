@@ -34,7 +34,7 @@ uv run python -m pytest
 ## openapi.yaml
 
 APIの仕様書（v1.1.0）。アプリ側もこのファイルを参照する
-https://github.com/indian-to-the-right/backend/blob/main/docs/openapi.yaml
+[docs/openapi.yaml](docs/openapi.yaml)
 
 変更するときは、チームで相談して決めてから、このファイルを直す
 
